@@ -88,6 +88,9 @@ function VTKFile(filename)
   # Check if data is stored in "appended" mode
   marker = findfirst("<AppendedData encoding=\"raw\">", raw_file_contents)
   if isnothing(marker)
+    marker = findfirst("<AppendedData encoding=\"base64\">", raw_file_contents)
+  end
+  if isnothing(marker)
     # `appended_data` remains empty and the LightXML library may parse the entire string
     appended_data = UInt8[]
     xml_file_contents = raw_file_contents
@@ -182,6 +185,26 @@ function Base.show(io::IO, vtk_file::VTKFile)
                repr(vtk_file.n_points), ", ",
                repr(vtk_file.n_cells),
                ")")
+end
+
+# Return true if the appended data is encoded in base64 instead of being stored as raw binary data
+function is_base64_encoded(vtk_file::VTKFile)
+  appended_data = find_element(LightXML.root(vtk_file.xml_file), "AppendedData")
+  return attribute(appended_data, "encoding", required = true) == "base64"
+end
+
+# Return `n_bytes` bytes of the appended data starting at `offset`, and the offset of what follows.
+# In base64, each group of three bytes is stored as four characters, the last group being padded, and
+# offsets count characters.
+function read_appended_data(vtk_file::VTKFile, offset, n_bytes)
+  if is_base64_encoded(vtk_file)
+    next_offset = offset + 4 * cld(n_bytes, 3)
+    decoded = base64decode(vtk_file.appended_data[(offset + 1):next_offset])
+    return decoded[1:n_bytes], next_offset
+  else
+    next_offset = offset + n_bytes
+    return view(vtk_file.appended_data, (offset + 1):next_offset), next_offset
+  end
 end
 
 # Return `Piece` XML element that contains all VTK data
@@ -801,42 +824,32 @@ end
 
 # Retrieve actual data for XML data array (version for storage format "appended")
 function get_data(data_array::VTKDataArray{T, N, <:FormatAppended}) where {T, N}
-  raw = data_array.vtk_file.appended_data
-  HeaderType = header_type(data_array.vtk_file)
+  vtk_file = data_array.vtk_file
+  offset = data_array.offset
+  HeaderType = header_type(vtk_file)
+
+  # The first integer of type `header_type` is the number of blocks if data is stored compressed, and
+  # the number of bytes to read otherwise
+  first_bytes, _ = read_appended_data(vtk_file, offset, sizeof(HeaderType))
+  first_integer = Int(only(reinterpret(HeaderType, first_bytes)))
 
   if is_compressed(data_array)
     # If data is stored compressed, the header consists of `3 + num_blocks` integers of type `header_type`.
     # The sum of the subsequent blocks contains the total number of compressed bytes to read.
-    first = data_array.offset + 1
-    header_num_blocks = reinterpret(HeaderType,
-                                    raw[first:(first + sizeof(HeaderType) - 1)])[1]
-    header_len = 3 + header_num_blocks
-
-    last_header = data_array.offset + header_len * sizeof(HeaderType)
-    header = Int.(reinterpret(HeaderType, raw[first:last_header]))
+    header_len = 3 + first_integer
+    header_bytes, offset_data = read_appended_data(vtk_file, offset,
+                                                   header_len * sizeof(HeaderType))
+    header = Int.(reinterpret(HeaderType, header_bytes))
     n_bytes = sum(@view header[4:end])
 
-    first_data = last_header + 1
-    last_data = first_data + n_bytes - 1
-
     # Pass data through ZLib decompressor
-    if last_data > length(raw)
-      @show data_array data_array.vtk_file.xml_file
-      @show first, last_data, size(raw)
-      error("mistake in get_data")
-    end
-
-    uncompressed = transcode(ZlibDecompressor, raw[first_data:last_data])
+    compressed, _ = read_appended_data(vtk_file, offset_data, n_bytes)
+    uncompressed = transcode(ZlibDecompressor, Vector{UInt8}(compressed))
   else
-    # If data is stored uncompressed, the first integer of type `header_type` is the header and
-    # contains the number of bytes to read
-    first = data_array.offset + 1
-    last = data_array.offset + sizeof(HeaderType)
-    header = Int.(reinterpret(HeaderType, raw[first:last]))
-    n_bytes = header[1]
-    first = data_array.offset + sizeof(HeaderType) + 1
-    last = first + n_bytes - 1
-    uncompressed = view(raw, first:last)
+    # If data is stored uncompressed, the header is directly followed by the data. Read them together,
+    # since they are also encoded together in base64, and discard the header.
+    raw, _ = read_appended_data(vtk_file, offset, sizeof(HeaderType) + first_integer)
+    uncompressed = view(raw, (sizeof(HeaderType) + 1):length(raw))
   end
 
   v = reinterpret(T, uncompressed)
