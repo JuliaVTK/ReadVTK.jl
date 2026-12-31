@@ -6,7 +6,7 @@ using Downloads: download
 
 using CodecZlib: ZlibDecompressor
 using LightXML: LightXML, XMLDocument, XMLElement, parse_string, attribute, has_attribute,
-                child_elements, free, content, find_element
+                child_elements, child_nodes, free, content, find_element, is_textnode
 
 using Reexport: @reexport
 @reexport using VTKBase: VTKBase
@@ -840,6 +840,23 @@ function get_data(data_array::VTKDataArray{T, N, <:FormatAppended}) where {T, N}
   end
 
   v = reinterpret(T, uncompressed)
+  if N == 1
+    # If it is a one dimensional array, just return it as is
+    return v
+  else
+    # Otherwise, reshape into two-dimensional array
+    return reshape(v, N, :)
+  end
+end
+
+# Retrieve actual data for XML data array (version for storage format "ascii")
+function get_data(data_array::VTKDataArray{T, N, <:FormatAscii}) where {T, N}
+  # The values are stored as text and separated by whitespace. Only use the text that belongs to the
+  # data array itself, since VTK sometimes adds additional XML tags with further information.
+  text = join(content(node)
+              for node in child_nodes(data_array.data_array) if is_textnode(node))
+  v = parse.(T, split(text))
+
   if N == 1
     # If it is a one dimensional array, just return it as is
     return v
