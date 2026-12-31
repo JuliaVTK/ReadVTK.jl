@@ -79,6 +79,7 @@ Further example VTK files can be found in the
 
 ### What works
 * Reading in VTK XML files of type `UnstructuredGrid`, `StructuredGrid`, `RectilinearGrid`,`ImageData`, `PUnstructuredGrid`, `PStructuredGrid`, `PRectilinearGrid`,`PImageData`, or `PolyData`
+* Reading appended data that is stored as raw binary data or encoded in base64
 * Extracting cell or point data
 * Extracting field data
 * Extracting point coordinates
